@@ -1,0 +1,554 @@
+{
+  "name": "VEMS - Document Expiry Alerts",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      },
+      "id": "a1111111-1111-1111-1111-111111111111",
+      "name": "Schedule: Daily 9AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [240, 400],
+      "notes": "Runs every day at 9:00 AM. Adjust cron expression if needed."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "cfg-1",
+              "name": "firebaseProjectId",
+              "value": "YOUR_FIREBASE_PROJECT_ID",
+              "type": "string"
+            },
+            {
+              "id": "cfg-2",
+              "name": "adminEmail",
+              "value": "admin@yourcompany.com",
+              "type": "string"
+            },
+            {
+              "id": "cfg-3",
+              "name": "senderEmail",
+              "value": "vems@yourcompany.com",
+              "type": "string"
+            },
+            {
+              "id": "cfg-4",
+              "name": "senderName",
+              "value": "VEMS Alert System",
+              "type": "string"
+            },
+            {
+              "id": "cfg-5",
+              "name": "twilioAccountSid",
+              "value": "YOUR_TWILIO_ACCOUNT_SID",
+              "type": "string"
+            },
+            {
+              "id": "cfg-6",
+              "name": "twilioFromWhatsApp",
+              "value": "whatsapp:+14155238886",
+              "type": "string"
+            },
+            {
+              "id": "cfg-7",
+              "name": "adminWhatsApp",
+              "value": "whatsapp:+91XXXXXXXXXX",
+              "type": "string"
+            },
+            {
+              "id": "cfg-8",
+              "name": "telegramChatId",
+              "value": "YOUR_TELEGRAM_CHAT_ID",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a2222222-2222-2222-2222-222222222222",
+      "name": "Set Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.3,
+      "position": [460, 400],
+      "notes": "UPDATE all placeholder values before activating."
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "='https://firestore.googleapis.com/v1/projects/' + $('Set Config').first().json.firebaseProjectId + '/databases/(default)/documents/vehicles?pageSize=1000'",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleApi",
+        "options": {}
+      },
+      "id": "a3333333-3333-3333-3333-333333333333",
+      "name": "HTTP: Fetch Vehicles",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [680, 400],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_WITH_YOUR_GOOGLE_CREDENTIAL_ID",
+          "name": "Google API"
+        }
+      },
+      "notes": "Fetches all vehicle documents from Firestore. Set up Google API credential with Firestore scope."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ============================================================\n// VEMS - Parse Firestore Vehicles & Calculate Expiry Alerts\n// ============================================================\nconst today = new Date();\ntoday.setHours(0, 0, 0, 0);\n\n// Parse raw Firestore REST API response\nconst response = $input.first().json;\nconst firestoreDocs = response.documents || [];\n\n// Helper: extract typed value from Firestore field\nfunction getField(fields, name) {\n  const f = fields[name];\n  if (!f) return null;\n  if (f.stringValue !== undefined) return f.stringValue;\n  if (f.timestampValue !== undefined) return f.timestampValue;\n  if (f.integerValue !== undefined) return parseInt(f.integerValue);\n  if (f.doubleValue !== undefined) return parseFloat(f.doubleValue);\n  return null;\n}\n\n// Document types to monitor\nconst DOC_TYPES = [\n  { field: 'insuranceExpiryDate',    label: 'Insurance' },\n  { field: 'licenseExpiryDate',      label: 'Driving License' },\n  { field: 'permitExpiryDate',       label: 'Permit' },\n  { field: 'pollutionExpiryDate',    label: 'Pollution Certificate' },\n  { field: 'registrationExpiryDate', label: 'Registration' }\n];\n\n// Alert trigger thresholds (exact days remaining)\nconst TRIGGER_DAYS = [30, 15, 7];\nconst alerts = [];\n\nfor (const doc of firestoreDocs) {\n  const f = doc.fields || {};\n  const vehicleNumber = getField(f, 'vehicleNumber');\n  if (!vehicleNumber) continue;\n\n  const driverName   = getField(f, 'driverName')   || 'N/A';\n  const mobileNumber = getField(f, 'mobileNumber') || 'N/A';\n\n  for (const dt of DOC_TYPES) {\n    const raw = getField(f, dt.field);\n    if (!raw) continue;\n\n    const expiry = new Date(raw);\n    expiry.setHours(0, 0, 0, 0);\n    const daysRemaining = Math.floor((expiry.getTime() - today.getTime()) / 86400000);\n\n    let alertPeriod = null;\n    let status = '';\n\n    if (daysRemaining <= 0) {\n      // Document already expired - alert daily\n      alertPeriod = 'expired';\n      status = 'Expired';\n    } else if (TRIGGER_DAYS.includes(daysRemaining)) {\n      // Exactly 30, 15, or 7 days remaining - alert once\n      alertPeriod = daysRemaining + 'days';\n      status = 'Upcoming';\n    }\n\n    if (!alertPeriod) continue;\n\n    const alertDate = today.toISOString().split('T')[0];\n\n    // Deduplication key:\n    // - Upcoming: no date → prevents duplicate alerts across days\n    // - Expired:  with date → allows daily reminders until renewed\n    const dedupeKey = alertPeriod === 'expired'\n      ? vehicleNumber + '_' + dt.field + '_expired_' + alertDate\n      : vehicleNumber + '_' + dt.field + '_' + alertPeriod;\n\n    const pad = n => String(n).padStart(2, '0');\n    const expiryFormatted = pad(expiry.getDate()) + '-' + pad(expiry.getMonth() + 1) + '-' + expiry.getFullYear();\n    const remainingText = daysRemaining <= 0\n      ? 'EXPIRED (' + Math.abs(daysRemaining) + ' day(s) overdue)'\n      : daysRemaining + ' days remaining';\n\n    alerts.push({\n      json: {\n        vehicleNumber,\n        driverName,\n        mobileNumber,\n        documentType:       dt.label,\n        documentField:      dt.field,\n        expiryDate:         expiry.toISOString().split('T')[0],\n        expiryDateFormatted: expiryFormatted,\n        daysRemaining,\n        remainingText,\n        alertPeriod,\n        status,\n        alertDate,\n        dedupeKey\n      }\n    });\n  }\n}\n\nconsole.log('[VEMS] Scanned: ' + firestoreDocs.length + ' vehicle(s) | Alerts found: ' + alerts.length);\n\nif (alerts.length === 0) {\n  return [{ json: { _noAlerts: true, message: 'No document alerts to send today', alertCount: 0 } }];\n}\n\nreturn alerts;"
+      },
+      "id": "a4444444-4444-4444-4444-444444444444",
+      "name": "Code: Process & Generate Alerts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 400]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cond-has-alerts",
+              "leftValue": "={{ $json._noAlerts }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a5555555-5555-5555-5555-555555555555",
+      "name": "IF: Has Alerts?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1120, 400],
+      "notes": "TRUE → has alerts to process. FALSE → no documents expiring today."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "='https://firestore.googleapis.com/v1/projects/' + $('Set Config').first().json.firebaseProjectId + '/databases/(default)/documents:runQuery'",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleApi",
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={{ JSON.stringify({ structuredQuery: { from: [{ collectionId: 'alerts' }], where: { fieldFilter: { field: { fieldPath: 'dedupeKey' }, op: 'EQUAL', value: { stringValue: $json.dedupeKey } } }, limit: 1 } }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "a6666666-6666-6666-6666-666666666666",
+      "name": "HTTP: Check Duplicate Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1360, 260],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_WITH_YOUR_GOOGLE_CREDENTIAL_ID",
+          "name": "Google API"
+        }
+      },
+      "notes": "Queries the 'alerts' collection to check if this exact alert was already sent."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// ============================================================\n// VEMS - Evaluate Deduplication Check Result\n// ============================================================\n\n// HTTP response from Firestore runQuery\nconst queryResult = $input.item.json;\n\n// Original alert data (paired item from IF: Has Alerts?)\nconst alertData = $('IF: Has Alerts?').item.json;\n\n// Firestore runQuery returns an array\n// If any result has a 'document' property → match found → DUPLICATE\nlet isDuplicate = false;\n\nif (Array.isArray(queryResult)) {\n  isDuplicate = queryResult.some(r => r && r.document !== undefined);\n} else if (queryResult && queryResult.document) {\n  isDuplicate = true;\n}\n\nconsole.log('[VEMS] Dedup check → ' + alertData.dedupeKey + ' | isDuplicate: ' + isDuplicate);\n\nreturn [{\n  json: {\n    ...alertData,\n    isNewAlert: !isDuplicate,\n    _isDuplicate: isDuplicate\n  }\n}];"
+      },
+      "id": "a7777777-7777-7777-7777-777777777777",
+      "name": "Code: Evaluate Dedup",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 260]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cond-new-alert",
+              "leftValue": "={{ $json.isNewAlert }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a8888888-8888-8888-8888-888888888888",
+      "name": "IF: Is New Alert?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1800, 260],
+      "notes": "TRUE → new alert, send notifications. FALSE → already sent, skip."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// ============================================================\n// VEMS - Format Notification Messages (Email, WhatsApp, Telegram)\n// ============================================================\nconst a = $input.item.json;\nconst isExp = a.status === 'Expired';\nconst color  = isExp ? '#dc3545' : '#e67e00';\nconst bgLight = isExp ? '#fff5f5' : '#fff8e1';\nconst icon   = isExp ? '🔴' : '🟡';\n\n// ── Email Subject ──────────────────────────────────────────\nconst emailSubject = icon + ' VEMS Alert: ' + a.documentType +\n  ' Expiry | ' + a.vehicleNumber + ' | ' + a.status;\n\n// ── Email Body (HTML) ──────────────────────────────────────\nconst emailBody = [\n  '<!DOCTYPE html><html><head><meta charset=UTF-8></head>',\n  '<body style=font-family:Arial,sans-serif;background:#f0f2f5;padding:24px;margin:0>',\n  '<div style=max-width:580px;background:#fff;border-radius:12px;overflow:hidden>',\n\n  '<div style=background:' + color + ';padding:24px>',\n  '<h2 style=color:#fff;margin:0;font-size:22px>' + icon + ' VEMS — Document Expiry Alert</h2>',\n  '<p style=color:#fff;margin-top:6px;margin-bottom:0;font-size:13px;opacity:0.9>',\n  'Vehicle Entry Management System | Automated Notification</p>',\n  '</div>',\n\n  '<div style=padding:24px>',\n  '<h3 style=color:#333;margin-top:0;margin-bottom:16px;font-size:16px>Vehicle Details</h3>',\n  '<table style=width:100%;border-collapse:collapse;font-size:14px>',\n\n  '<tr><td style=padding:10px;background:#f8f9fa;font-weight:bold;width:42%;color:#555>Vehicle Number</td>',\n  '<td style=padding:10px;background:#f8f9fa;font-weight:bold;color:#1a1a1a;letter-spacing:1px>' + a.vehicleNumber + '</td></tr>',\n\n  '<tr><td style=padding:10px;font-weight:bold;color:#555>Driver Name</td>',\n  '<td style=padding:10px;color:#333>' + a.driverName + '</td></tr>',\n\n  '<tr><td style=padding:10px;background:#f8f9fa;font-weight:bold;color:#555>Mobile Number</td>',\n  '<td style=padding:10px;background:#f8f9fa;color:#333>' + a.mobileNumber + '</td></tr>',\n\n  '</table>',\n\n  '<h3 style=color:#333;margin-top:20px;margin-bottom:16px;font-size:16px>Document Details</h3>',\n  '<table style=width:100%;border-collapse:collapse;font-size:14px>',\n\n  '<tr><td style=padding:10px;font-weight:bold;color:#555;width:42%>Document Type</td>',\n  '<td style=padding:10px;color:#333;font-weight:bold>' + a.documentType + '</td></tr>',\n\n  '<tr><td style=padding:10px;background:#f8f9fa;font-weight:bold;color:#555>Expiry Date</td>',\n  '<td style=padding:10px;background:#f8f9fa;color:#333>' + a.expiryDateFormatted + '</td></tr>',\n\n  '<tr><td style=padding:10px;font-weight:bold;color:#555>Alert Status</td>',\n  '<td style=padding:10px>',\n  '<span style=background:' + color + ';color:#fff;padding:4px 12px;border-radius:20px;font-size:12px;font-weight:bold>' + a.status + '</span>',\n  '</td></tr>',\n\n  '<tr><td style=padding:10px;background:#f8f9fa;font-weight:bold;color:#555>Days Remaining</td>',\n  '<td style=padding:10px;background:#f8f9fa;color:' + color + ';font-weight:bold;font-size:15px>' + a.remainingText + '</td></tr>',\n\n  '</table>',\n\n  '<div style=margin-top:20px;padding:16px;background:' + bgLight + ';border-radius:8px>',\n  '<p style=margin:0;font-weight:bold;color:' + color + ';font-size:14px>',\n  '⚠️ Action Required: Please renew the ' + a.documentType + ' for vehicle ' + a.vehicleNumber + ' immediately to avoid legal penalties and ensure road compliance.',\n  '</p></div>',\n  '</div>',\n\n  '<div style=padding:14px;text-align:center;background:#f8f9fa>',\n  '<small style=color:#999;font-size:12px>',\n  'This is an automated alert from VEMS | Alert Date: ' + a.alertDate + ' | Do not reply to this email',\n  '</small>',\n  '</div>',\n  '</div></body></html>'\n].join('');\n\n// ── WhatsApp Message ───────────────────────────────────────\nconst whatsappMessage =\n  icon + ' *VEMS Document Expiry Alert*\\n\\n' +\n  '🚗 *Vehicle:* ' + a.vehicleNumber + '\\n' +\n  '👤 *Driver:* ' + a.driverName + '\\n' +\n  '📱 *Mobile:* ' + a.mobileNumber + '\\n\\n' +\n  '📋 *Document:* ' + a.documentType + '\\n' +\n  '📅 *Expiry Date:* ' + a.expiryDateFormatted + '\\n' +\n  '⏳ *Status:* ' + a.status + '\\n' +\n  '📊 *' + a.remainingText + '*\\n\\n' +\n  '⚠️ Please renew immediately to avoid legal penalties!\\n\\n' +\n  '_Automated alert from VEMS | ' + a.alertDate + '_';\n\n// ── Telegram Message (HTML) ────────────────────────────────\nconst telegramMessage =\n  icon + ' <b>VEMS Document Expiry Alert</b>\\n\\n' +\n  '🚗 <b>Vehicle:</b> <code>' + a.vehicleNumber + '</code>\\n' +\n  '👤 <b>Driver:</b> ' + a.driverName + '\\n' +\n  '📱 <b>Mobile:</b> ' + a.mobileNumber + '\\n\\n' +\n  '📋 <b>Document:</b> ' + a.documentType + '\\n' +\n  '📅 <b>Expiry Date:</b> ' + a.expiryDateFormatted + '\\n' +\n  '⏳ <b>Status:</b> ' + a.status + '\\n' +\n  '📊 <b>' + a.remainingText + '</b>\\n\\n' +\n  '⚠️ <b>Please renew immediately to avoid legal penalties!</b>\\n\\n' +\n  '<i>Automated alert from VEMS | ' + a.alertDate + '</i>';\n\nreturn [{\n  json: {\n    ...a,\n    emailSubject,\n    emailBody,\n    whatsappMessage,\n    telegramMessage\n  }\n}];"
+      },
+      "id": "a9999999-9999-9999-9999-999999999999",
+      "name": "Code: Format Messages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2040, 120]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $('Set Config').first().json.senderEmail }}",
+        "toEmail": "={{ $('Set Config').first().json.adminEmail }}",
+        "subject": "={{ $json.emailSubject }}",
+        "emailFormat": "html",
+        "message": "={{ $json.emailBody }}",
+        "options": {}
+      },
+      "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+      "name": "Email: Send Alert",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [2280, 120],
+      "credentials": {
+        "smtp": {
+          "id": "REPLACE_WITH_YOUR_SMTP_CREDENTIAL_ID",
+          "name": "SMTP"
+        }
+      },
+      "notes": "Configure SMTP credentials. Supports Gmail, Outlook, or any SMTP server."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "='https://api.twilio.com/2010-04-01/Accounts/' + $('Set Config').first().json.twilioAccountSid + '/Messages.json'",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "From",
+              "value": "={{ $('Set Config').first().json.twilioFromWhatsApp }}"
+            },
+            {
+              "name": "To",
+              "value": "={{ $('Set Config').first().json.adminWhatsApp }}"
+            },
+            {
+              "name": "Body",
+              "value": "={{ $json.whatsappMessage }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "abababab-abab-abab-abab-abababababab",
+      "name": "HTTP: Send WhatsApp",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [2520, 120],
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "REPLACE_WITH_YOUR_TWILIO_CREDENTIAL_ID",
+          "name": "Twilio Basic Auth"
+        }
+      },
+      "notes": "Optional - WhatsApp via Twilio. Requires Twilio account with WhatsApp sandbox enabled. Disable node if not using."
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $('Set Config').first().json.telegramChatId }}",
+        "text": "={{ $json.telegramMessage }}",
+        "additionalFields": {
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "acacacac-acac-acac-acac-acacacacacac",
+      "name": "Telegram: Send Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.1,
+      "position": [2760, 120],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_YOUR_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram Bot API"
+        }
+      },
+      "notes": "Optional - Telegram Bot. Create bot via @BotFather. Disable node if not using."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "='https://firestore.googleapis.com/v1/projects/' + $('Set Config').first().json.firebaseProjectId + '/databases/(default)/documents/alerts?documentId=' + encodeURIComponent($json.dedupeKey)",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleApi",
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={{ JSON.stringify({ fields: { vehicleNumber: { stringValue: $json.vehicleNumber }, driverName: { stringValue: $json.driverName }, mobileNumber: { stringValue: $json.mobileNumber || '' }, documentType: { stringValue: $json.documentType }, documentField: { stringValue: $json.documentField }, expiryDate: { stringValue: $json.expiryDate }, alertDate: { stringValue: $json.alertDate }, daysRemaining: { integerValue: String($json.daysRemaining) }, alertPeriod: { stringValue: $json.alertPeriod }, status: { stringValue: $json.status }, dedupeKey: { stringValue: $json.dedupeKey }, notificationSent: { booleanValue: true }, createdAt: { timestampValue: new Date().toISOString() } } }) }}",
+        "options": {}
+      },
+      "id": "adadadad-adad-adad-adad-adadadadadad",
+      "name": "HTTP: Save Alert to Firestore",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [3000, 120],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_WITH_YOUR_GOOGLE_CREDENTIAL_ID",
+          "name": "Google API"
+        }
+      },
+      "notes": "Saves alert record to Firestore 'alerts' collection. dedupeKey is used as the document ID."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// ============================================================\n// VEMS - Log Successful Alert Notification\n// ============================================================\nconst a = $('IF: Is New Alert?').item.json;\n\nconst logEntry = {\n  timestamp:     new Date().toISOString(),\n  level:         'INFO',\n  event:         'ALERT_SENT',\n  vehicleNumber: a.vehicleNumber,\n  driverName:    a.driverName,\n  documentType:  a.documentType,\n  status:        a.status,\n  daysRemaining: a.daysRemaining,\n  alertPeriod:   a.alertPeriod,\n  dedupeKey:     a.dedupeKey,\n  channels:      'Email, WhatsApp, Telegram',\n  message:       'Alert sent for ' + a.vehicleNumber + ' - ' + a.documentType + ' (' + a.remainingText + ')'\n};\n\nconsole.log('[VEMS LOG] ' + JSON.stringify(logEntry));\n\nreturn [{\n  json: {\n    ...a,\n    _log: logEntry,\n    _success: true,\n    _summary: icon + ' Alert sent: ' + a.vehicleNumber + ' | ' + a.documentType + ' | ' + a.status\n  }\n}];"
+      },
+      "id": "aeaeaeae-aeae-aeae-aeae-aeaeaeaeaeae",
+      "name": "Code: Log Success",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3240, 120],
+      "notes": "Logs each successful alert to n8n execution log. View in Executions tab."
+    },
+    {
+      "parameters": {},
+      "id": "afafafaf-afaf-afaf-afaf-afafafafafaf",
+      "name": "NoOp: No Alerts Today",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1360, 600],
+      "notes": "Reached when no documents are expiring today. Workflow ends cleanly."
+    },
+    {
+      "parameters": {},
+      "id": "b0b0b0b0-b0b0-b0b0-b0b0-b0b0b0b0b0b0",
+      "name": "NoOp: Duplicate Skipped",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [2040, 400],
+      "notes": "Reached when alert was already sent (duplicate). Skipped to prevent repeat notifications."
+    }
+  ],
+  "connections": {
+    "Schedule: Daily 9AM": {
+      "main": [
+        [
+          {
+            "node": "Set Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Config": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Fetch Vehicles",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Fetch Vehicles": {
+      "main": [
+        [
+          {
+            "node": "Code: Process & Generate Alerts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Process & Generate Alerts": {
+      "main": [
+        [
+          {
+            "node": "IF: Has Alerts?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Has Alerts?": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Check Duplicate Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "NoOp: No Alerts Today",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Check Duplicate Alert": {
+      "main": [
+        [
+          {
+            "node": "Code: Evaluate Dedup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Evaluate Dedup": {
+      "main": [
+        [
+          {
+            "node": "IF: Is New Alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Is New Alert?": {
+      "main": [
+        [
+          {
+            "node": "Code: Format Messages",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "NoOp: Duplicate Skipped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Format Messages": {
+      "main": [
+        [
+          {
+            "node": "Email: Send Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email: Send Alert": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Send WhatsApp",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Send WhatsApp": {
+      "main": [
+        [
+          {
+            "node": "Telegram: Send Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram: Send Alert": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Save Alert to Firestore",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Save Alert to Firestore": {
+      "main": [
+        [
+          {
+            "node": "Code: Log Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "versionId": "1.0.0",
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": "vems-workflow-001"
+  },
+  "id": "vems-document-expiry-alerts-001",
+  "tags": [
+    {
+      "createdAt": "2026-06-11T00:00:00.000Z",
+      "updatedAt": "2026-06-11T00:00:00.000Z",
+      "id": "tag-vems-001",
+      "name": "VEMS"
+    }
+  ]
+}
